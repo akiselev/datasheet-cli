@@ -355,3 +355,89 @@ fn all_anchors(
         )
         .collect()
 }
+
+// Unmodified producer delta emitted by the CPU PP-OCR worker on Ferrodoc's synthetic image-only PDF.
+#[test]
+fn ppocr_raster_identity_and_refined_state_replay_are_portable() {
+    use datasheet_compiler::ferrodoc::adapt_ferrodoc_state;
+    use ferrodoc_core::{ArtifactId, DocumentId, Sha256Digest as Digest};
+    use ferrodoc_ir::{
+        Document, DocumentMetadata, EvidenceDelta, MaterializedIrCheckpoint, materialize_state,
+    };
+    let pdf = include_bytes!("../../../tests/fixtures/ferrodoc_ppocr_scan.pdf");
+    let delta_bytes = include_bytes!("../../../tests/fixtures/ferrodoc_ppocr_scan_delta_v1.json");
+    let delta: EvidenceDelta = serde_json::from_slice(delta_bytes).unwrap();
+    let portable: FerrodocEvidenceDelta = serde_json::from_slice(delta_bytes).unwrap();
+    assert_eq!(
+        portable.logical_id().unwrap(),
+        "delta_a4f1d33722a25a49559f1e23337bb181e98cc1d1364a0e2e2d6029a465bce806"
+    );
+    assert_eq!(
+        portable.logical_id().unwrap(),
+        delta.id().unwrap().to_string()
+    );
+    let digest = Digest::of_bytes(pdf);
+    let initial = Document {
+        id: DocumentId::derive(&[digest.as_bytes()]),
+        input_digest: digest,
+        schema_version: delta.ir_schema,
+        metadata: DocumentMetadata::default(),
+        pages: vec![],
+    };
+    let mut state = ferrodoc_ir::DocumentStateManifest {
+        state_schema: ferrodoc_ir::DOCUMENT_STATE_SCHEMA.into(),
+        source_pdf_sha256: digest,
+        ir_schema: delta.ir_schema,
+        evidence_delta_ids: BTreeSet::from([delta.id().unwrap()]),
+        reconciliation_policy_id: Digest::of_bytes(b"portable raster replay"),
+        coverage: vec![],
+        parent_state_ids: BTreeSet::new(),
+        materialized_ir_checkpoint: None,
+    };
+    let mut tail = delta.clone();
+    tail.new_pages.clear();
+    tail.input_state_id = Some(state.id().unwrap());
+    tail.producer.configuration_digest = Digest::of_bytes(b"data consumer tail");
+    state.parent_state_ids.insert(state.id().unwrap());
+    state.evidence_delta_ids.insert(tail.id().unwrap());
+    let tail_bytes = tail.to_canonical_json().unwrap();
+    let replay = materialize_state(&initial, &[delta, tail], &state).unwrap();
+    let checkpoint = replay.to_canonical_json().unwrap();
+    let checkpoint_digest = Digest::of_bytes(&checkpoint);
+    state.materialized_ir_checkpoint = Some(MaterializedIrCheckpoint {
+        artifact_id: ArtifactId::derive(&[checkpoint_digest.as_bytes()]),
+        document_ir_logical_sha256: checkpoint_digest,
+        representation: "application/json".into(),
+    });
+    let manifest = state.to_canonical_json().unwrap();
+    let projected =
+        adapt_ferrodoc_state(pdf, &checkpoint, &manifest, &[delta_bytes, &tail_bytes]).unwrap();
+    assert_eq!(projected.document_state_id, state.id().unwrap().to_string());
+    let page = &projected.pages[0];
+    let lines: Vec<_> = page
+        .title_blocks
+        .iter()
+        .chain(&page.headings)
+        .chain(&page.paragraphs)
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|item| {
+        replay.pages[0]
+            .regions
+            .iter()
+            .flat_map(|r| &r.evidence)
+            .any(|e| {
+                e.id.as_str() == item.evidence_id && e.provenance.stage == ferrodoc_core::Stage::Ocr
+            })
+    }));
+    assert!(
+        adapt_ferrodoc_state(
+            b"wrong pdf",
+            &checkpoint,
+            &manifest,
+            &[delta_bytes, &tail_bytes]
+        )
+        .is_err()
+    );
+    assert!(adapt_ferrodoc_state(pdf, &checkpoint, &manifest, &[delta_bytes]).is_err());
+}

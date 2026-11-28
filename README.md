@@ -33,7 +33,7 @@ The output is structured JSON that you can pipe into your CAD tools, symbol gene
 
 ## Installation
 
-### From source (requires Rust 1.85+)
+### From source (requires Rust 1.95+)
 
 ```bash
 git clone https://github.com/akiselev/datasheet-cli
@@ -44,6 +44,20 @@ cargo install --path apps/datasheet-cli
 ## FDX workspace
 
 The repository is now a Cargo workspace. Durable evidence/claim contracts live in `datasheet-core`, deterministic candidate indexing and claim assembly in `datasheet-compiler`, model artifact contracts in `datasheet-model`, and the existing GPL command application in `apps/datasheet-cli`.
+
+The deterministic compiler accepts Ferrodoc evidence bundles. Supply the original PDF,
+canonical checkpoint, state manifest, vocabulary and every delta in replay order.
+
+```bash
+datasheet baseline bundle/document.json vocabulary.json \
+  --source-pdf bundle/source.pdf --ferrodoc-state bundle/state.json \
+  --evidence-delta bundle/baseline-delta.json \
+  --code-revision "$COMPILER_REVISION" --configuration-digest "$CONFIG_SHA256"
+```
+
+Repeat `--evidence-delta` for refinements. The compiler checks the PDF digest, replays the
+state, resolves cell source spans and emits anchors with the producer’s logical IDs.
+A table with an unresolved subject or qualifier remains available in the sketch.
 
 FDX1 defines state-aware evidence/claim contracts, FDX2 freezes the deterministic
 analog/power baseline, and the FDX3 contract foundation adds exact weak-label

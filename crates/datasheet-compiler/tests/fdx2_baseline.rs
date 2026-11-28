@@ -149,6 +149,93 @@ fn ambiguous_headers_abstain_and_missing_cells_never_become_zero() {
 }
 
 #[test]
+fn numbered_sections_and_comments_preserve_raw_row_applicability() {
+    assert_eq!(
+        infer_regime("5.2.1. I/O Electrical Characteristics")
+            .unwrap()
+            .0,
+        SpecificationRegime::Guaranteed
+    );
+    assert_eq!(
+        infer_regime("3) Recommended Operating Conditions")
+            .unwrap()
+            .0,
+        SpecificationRegime::RecommendedOperating
+    );
+    assert!(infer_regime("5.2.1. Typical Electrical Characteristics").is_none());
+    assert!(infer_regime("2.5 V Electrical Characteristics").is_none());
+    let mut input = document();
+    let table = &mut input.pages[0].tables[0];
+    let header = table
+        .cells
+        .iter_mut()
+        .find(|c| c.row == 0 && c.column == 2)
+        .unwrap();
+    header.text = "Comments".into();
+    table
+        .cells
+        .iter_mut()
+        .find(|c| c.row == 1 && c.column == 0)
+        .unwrap()
+        .text = "Input voltage @ VOUT = 5 V".into();
+    table.cells.retain(|c| !(c.row == 2 && c.column == 2));
+    let output = compile_analog_power_baseline(&input, producer(), &vocabulary(), None).unwrap();
+    let inline = output
+        .sketch
+        .conditions
+        .iter()
+        .find(|c| c.raw_text == "Input voltage @ VOUT = 5 V")
+        .unwrap();
+    assert_eq!(
+        inline.parsed_candidate.as_ref().unwrap().fields["source_role"],
+        "qualified_parameter"
+    );
+    assert!(matches!(
+        &inline.evidence_anchors[0].content_selector,
+        datasheet_core::ContentSelector::TableCell {
+            row: 1,
+            column: 0,
+            ..
+        }
+    ));
+    let note = output
+        .sketch
+        .conditions
+        .iter()
+        .find(|c| c.raw_text == "TA = 25 °C")
+        .unwrap();
+    assert_eq!(
+        note.parsed_candidate.as_ref().unwrap().fields["source_role"],
+        "notes_cell"
+    );
+    assert!(
+        output
+            .claim_bundle
+            .claims
+            .iter()
+            .any(|c| c.condition_candidate_ids.contains(&note.id))
+    );
+    assert!(output.row_results.iter().any(|row| {
+        row.row == 2
+            && row
+                .explanations
+                .iter()
+                .any(|r| r.contains("missing a source observation"))
+            && row.status != RowExtractionStatus::AcceptedByExtractor
+    }));
+}
+
+#[test]
+fn multiple_printed_parts_require_explicit_table_applicability() {
+    let mut input = document();
+    input.pages[0].title_blocks[0].text = "Example Devices ZX42-P/ZX43-P".into();
+    let actual = compile_analog_power_baseline(&input, producer(), &vocabulary(), None).unwrap();
+    assert_eq!(actual.sketch.subjects.len(), 2);
+    assert!(actual.claim_bundle.claims.is_empty());
+    assert!(actual.abstained_tables > 0);
+}
+
+#[test]
 fn duplicate_table_regions_refuse_ambiguous_anchor_ownership() {
     let mut duplicate = document();
     let table = duplicate.pages[0].tables[0].clone();
@@ -239,6 +326,7 @@ fn conditions_and_footnotes_are_table_scoped_and_anchored() {
         .find(|row| row.parameter_text == "Input voltage" && row.value_role == ValueRole::Minimum)
         .unwrap();
     assert_eq!(row.condition_candidate_ids.len(), 1);
+    assert_eq!(row.status, RowExtractionStatus::Ambiguous);
     assert!(
         row.explanations
             .iter()

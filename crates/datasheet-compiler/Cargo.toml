@@ -2,7 +2,7 @@
 name = "datasheet-compiler"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 repository.workspace = true
 authors.workspace = true
 description = "Deterministic electronics candidate compiler over pinned document evidence."
@@ -10,13 +10,15 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 datasheet-core.workspace = true
+ferrodoc-ir = { git = "https://github.com/akiselev/ferrodoc", rev = "62f75e6d32ee08616eac0d9e8546c4a6d222aa6b" }
 quantitas.workspace = true
 schemars.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 
 [dev-dependencies]
+ferrodoc-core = { git = "https://github.com/akiselev/ferrodoc", rev = "62f75e6d32ee08616eac0d9e8546c4a6d222aa6b" }
 serde_json.workspace = true
 
 [lints]

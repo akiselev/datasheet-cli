@@ -2,7 +2,7 @@
 name = "datasheet-cli"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 repository.workspace = true
 homepage = "https://github.com/akiselev/datasheet-cli"
 authors.workspace = true

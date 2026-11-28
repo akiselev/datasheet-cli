@@ -66,8 +66,17 @@ pub fn run_sketch(args: &SketchArgs) -> Result<()> {
 
 #[derive(Args, Debug)]
 pub struct BaselineArgs {
-    /// Minimized FDX0-shaped DocumentIR JSON (not a PDF parser)
+    /// FDX2 document JSON, or a producer checkpoint when --ferrodoc-state is supplied
     pub input: PathBuf,
+    /// Exact state manifest for a Ferrodoc checkpoint
+    #[arg(long, requires_all = ["source_pdf", "evidence_delta"])]
+    pub ferrodoc_state: Option<PathBuf>,
+    /// Original PDF bound to the Ferrodoc state manifest
+    #[arg(long, requires = "ferrodoc_state")]
+    pub source_pdf: Option<PathBuf>,
+    /// Complete evidence delta history in replay order (repeat for each delta)
+    #[arg(long, requires = "ferrodoc_state")]
+    pub evidence_delta: Vec<PathBuf>,
     /// Frozen predicate vocabulary snapshot JSON
     pub vocabulary: PathBuf,
     /// Output path; stdout when omitted
@@ -87,8 +96,25 @@ pub struct BaselineArgs {
 pub fn run_baseline(args: &BaselineArgs) -> Result<()> {
     let input = fs::read(&args.input)
         .with_context(|| format!("failed to read {}", args.input.display()))?;
-    let document: Fdx2Document = serde_json::from_slice(&input)
-        .with_context(|| format!("invalid FDX2 document {}", args.input.display()))?;
+    let document: Fdx2Document =
+        if let (Some(state), Some(source)) = (&args.ferrodoc_state, &args.source_pdf) {
+            let deltas = args
+                .evidence_delta
+                .iter()
+                .map(fs::read)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let slices = deltas.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            datasheet_compiler::ferrodoc::adapt_ferrodoc_state(
+                &fs::read(source)?,
+                &input,
+                &fs::read(state)?,
+                &slices,
+            )
+            .context("Ferrodoc state replay failed")?
+        } else {
+            serde_json::from_slice(&input)
+                .with_context(|| format!("invalid FDX2 document {}", args.input.display()))?
+        };
     let vocabulary_bytes = fs::read(&args.vocabulary)
         .with_context(|| format!("failed to read {}", args.vocabulary.display()))?;
     let vocabulary: PredicateVocabularySnapshot = serde_json::from_slice(&vocabulary_bytes)

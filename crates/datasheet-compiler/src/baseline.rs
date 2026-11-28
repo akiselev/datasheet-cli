@@ -59,6 +59,10 @@ pub struct Fdx2Table {
     pub header_rows: u32,
     pub cells: Vec<Fdx2Cell>,
     pub footnotes: Vec<Fdx2Footnote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Fdx2TextEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous_qualifiers: bool,
     pub reconstruction_quality: GeometryQuality,
 }
 
@@ -108,14 +112,18 @@ impl Fdx2Document {
                     "duplicate/empty page id".into(),
                 ));
             }
-            for item in
-                page.title_blocks
-                    .iter()
-                    .chain(&page.headings)
-                    .chain(&page.paragraphs)
-                    .chain(page.tables.iter().flat_map(|table| {
-                        table.footnotes.iter().map(|footnote| &footnote.evidence)
-                    }))
+            for item in page
+                .title_blocks
+                .iter()
+                .chain(&page.headings)
+                .chain(&page.paragraphs)
+                .chain(page.tables.iter().flat_map(|table| {
+                    table
+                        .footnotes
+                        .iter()
+                        .map(|footnote| &footnote.evidence)
+                        .chain(&table.conditions)
+                }))
             {
                 validate_text_evidence(item, &mut evidence)?;
             }
@@ -125,8 +133,7 @@ impl Fdx2Document {
                     || !table_regions.insert(&table.region_id)
                     || table.rows == 0
                     || table.columns == 0
-                    || table.header_rows == 0
-                    || table.header_rows >= table.rows
+                    || table.header_rows > table.rows
                 {
                     return Err(BaselineError::InvalidDocument("invalid table shape".into()));
                 }
@@ -137,8 +144,14 @@ impl Fdx2Document {
                         || cell.column >= table.columns
                         || cell.row_span == 0
                         || cell.column_span == 0
-                        || cell.row + cell.row_span > table.rows
-                        || cell.column + cell.column_span > table.columns
+                        || cell
+                            .row
+                            .checked_add(cell.row_span)
+                            .is_none_or(|end| end > table.rows)
+                        || cell
+                            .column
+                            .checked_add(cell.column_span)
+                            .is_none_or(|end| end > table.columns)
                         || cell.evidence_id.is_empty()
                         || source_ids.iter().any(|id| id.is_empty())
                         || !source_ids.contains(&cell.evidence_id)
@@ -191,7 +204,11 @@ impl Fdx2Document {
                 .ok_or_else(|| BaselineError::InvalidAnchor("table cell missing".into()))?;
             let sources = cell_source_evidence_ids(cell);
             let anchored_sources: BTreeSet<_> = anchor.evidence_ids.iter().collect();
-            if anchored_sources != sources {
+            if anchored_sources != sources
+                || anchor.region_id.as_ref() != Some(table_region_id)
+                || anchor.source_geometry != cell.geometry
+                || anchor.geometry_quality != cell.geometry_quality
+            {
                 return Err(BaselineError::InvalidAnchor(
                     "table cell source evidence mismatch".into(),
                 ));
@@ -199,18 +216,24 @@ impl Fdx2Document {
             return Ok(());
         }
         for evidence_id in &anchor.evidence_ids {
-            let text_found =
-                page.title_blocks
-                    .iter()
-                    .chain(&page.headings)
-                    .chain(&page.paragraphs)
-                    .chain(page.tables.iter().flat_map(|table| {
-                        table.footnotes.iter().map(|footnote| &footnote.evidence)
-                    }))
-                    .any(|item| {
-                        item.evidence_id == *evidence_id
-                            && anchor.region_id.as_ref() == Some(&item.region_id)
-                    });
+            let text_found = page
+                .title_blocks
+                .iter()
+                .chain(&page.headings)
+                .chain(&page.paragraphs)
+                .chain(page.tables.iter().flat_map(|table| {
+                    table
+                        .footnotes
+                        .iter()
+                        .map(|footnote| &footnote.evidence)
+                        .chain(&table.conditions)
+                }))
+                .any(|item| {
+                    item.evidence_id == *evidence_id
+                        && anchor.region_id.as_ref() == Some(&item.region_id)
+                        && anchor.source_geometry == item.geometry
+                        && anchor.geometry_quality == item.geometry_quality
+                });
             if !text_found {
                 return Err(BaselineError::InvalidAnchor(evidence_id.clone()));
             }
@@ -289,6 +312,14 @@ pub struct HeaderInference {
 }
 
 pub fn infer_header_roles(table: &Fdx2Table) -> HeaderInference {
+    if u64::from(table.columns) > table.cells.len() as u64 {
+        return HeaderInference {
+            status: InferenceStatus::Abstained,
+            roles: vec![],
+            signature: String::new(),
+            explanations: vec!["fewer populated cells than declared columns".into()],
+        };
+    }
     let mut headers = vec![String::new(); table.columns as usize];
     for cell in table
         .cells
@@ -358,7 +389,7 @@ fn header_role_candidates(normalized: &str) -> Vec<ColumnRole> {
         "unit" | "units" => vec![ColumnRole::Unit],
         "rating" => vec![ColumnRole::Rating],
         "package" => vec![ColumnRole::Package],
-        "note" | "notes" => vec![ColumnRole::Notes],
+        "note" | "notes" | "comment" | "comments" | "remark" | "remarks" => vec![ColumnRole::Notes],
         // Generic `value` and merged `rating/package` are intentionally ambiguous.
         "value" | "rating package" | "package rating" | "" => vec![],
         _ => vec![],
@@ -395,6 +426,9 @@ pub fn section_rules() -> Vec<SectionRule> {
         (
             [
                 "electrical characteristics",
+                "io electrical characteristics",
+                "i o electrical characteristics",
+                "input output electrical characteristics",
                 "dc characteristics",
                 "ac characteristics",
                 "dc ac characteristics",
@@ -424,6 +458,18 @@ pub fn section_rules() -> Vec<SectionRule> {
 
 #[must_use]
 pub fn infer_regime(heading: &str) -> Option<(SpecificationRegime, String)> {
+    let heading = heading.trim();
+    let heading = heading
+        .split_once(char::is_whitespace)
+        .and_then(|(number, rest)| {
+            let components = number.trim_end_matches(['.', ')']);
+            (!components.is_empty()
+                && components
+                    .split('.')
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+            .then_some(rest)
+        })
+        .unwrap_or(heading);
     let normalized = normalize_label(heading);
     section_rules()
         .into_iter()
@@ -494,25 +540,24 @@ pub fn retrieve_predicates(
             score += 50;
             reasons.push("parameter alias matched".into());
         }
-        if let Some(symbol) = &symbol {
-            if term
+        if let Some(symbol) = &symbol
+            && term
                 .symbol_aliases
                 .iter()
                 .any(|alias| normalize_symbol(alias) == *symbol)
-            {
-                score += 40;
-                reasons.push("symbol alias matched".into());
-            }
+        {
+            score += 40;
+            reasons.push("symbol alias matched".into());
         }
         if term.regime_constraints.contains(regime) {
             score += 10;
             reasons.push("regime constraint matched".into());
         }
-        if let Some(category) = category_prior {
-            if term.category_scope.iter().any(|scope| scope == category) {
-                score += 5;
-                reasons.push("category prior matched".into());
-            }
+        if let Some(category) = category_prior
+            && term.category_scope.iter().any(|scope| scope == category)
+        {
+            score += 5;
+            reasons.push("category prior matched".into());
         }
         results.push(PredicateScore {
             predicate_term_id: term.id.clone(),
@@ -606,7 +651,11 @@ pub fn compile_analog_power_baseline(
                 .iter()
                 .rev()
                 .find_map(|heading| infer_regime(heading));
-            if header.status == InferenceStatus::Abstained || regime.is_none() {
+            if header.status == InferenceStatus::Abstained
+                || regime.is_none()
+                || sketch.subjects.len() != 1
+                || table.ambiguous_qualifiers
+            {
                 abstained_tables += 1;
                 header_inferences.push(header);
                 sketch.tables.push(table_candidate);
@@ -686,6 +735,14 @@ pub fn compile_analog_power_baseline(
         }
     }
     let claim_bundle = assemble_claim_bundle(&sketch, vocabulary, &selections)?;
+    let warnings = match sketch.subjects.len() {
+        0 => vec!["No source-backed component subject; claims abstained.".into()],
+        1 => vec![],
+        _ => vec![
+            "Multiple component designations lack explicit table applicability; claims abstained."
+                .into(),
+        ],
+    };
     Ok(DeterministicBaseline {
         schema_version: FDX2_BASELINE_SCHEMA.into(),
         ruleset_version: FDX2_RULESET_VERSION.into(),
@@ -697,7 +754,7 @@ pub fn compile_analog_power_baseline(
             .map(|pending| pending.result)
             .collect(),
         abstained_tables,
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -740,17 +797,22 @@ fn index_text_and_sections(
                 raw_text: title.text.clone(),
                 anchor: anchor.clone(),
             });
-            if sketch.subjects.is_empty() {
-                if let Some(subject) = extract_subject_designation(&title.text) {
-                    sketch.subjects.push(SubjectCandidate {
-                        id: anchored_text_id("subject", subject, &anchor)?,
-                        kind: SubjectKind::Part,
-                        raw_designation: subject.into(),
-                        manufacturer_hint: extract_manufacturer_hint(&title.text, subject),
-                        normalized_search_key: Some(normalize_symbol(subject)),
-                        evidence_anchor: anchor,
-                    });
+            for subject in subject_designations(&title.text) {
+                if sketch
+                    .subjects
+                    .iter()
+                    .any(|item| item.raw_designation == subject)
+                {
+                    continue;
                 }
+                sketch.subjects.push(SubjectCandidate {
+                    id: anchored_text_id("subject", subject, &anchor)?,
+                    kind: SubjectKind::Part,
+                    raw_designation: subject.into(),
+                    manufacturer_hint: extract_manufacturer_hint(&title.text, subject),
+                    normalized_search_key: Some(normalize_symbol(subject)),
+                    evidence_anchor: anchor.clone(),
+                });
             }
         }
         for heading in &page.headings {
@@ -780,9 +842,6 @@ fn index_text_and_sections(
                 anchor,
             });
         }
-    }
-    if sketch.subjects.is_empty() {
-        return Err(BaselineError::MissingSubject);
     }
     Ok(())
 }
@@ -854,13 +913,16 @@ fn compile_table_rows(
     sketch: &mut DatasheetSketch,
 ) -> Result<Vec<PendingRow>, BaselineError> {
     let mut rows = vec![];
-    for row_index in table.header_rows..table.rows {
-        let row_cells: BTreeMap<_, _> = table
-            .cells
-            .iter()
-            .filter(|cell| cell.row == row_index)
-            .map(|cell| (cell.column, cell))
-            .collect();
+    let mut populated = BTreeMap::<u32, BTreeMap<u32, &Fdx2Cell>>::new();
+    for cell in &table.cells {
+        if cell.row >= table.header_rows {
+            populated
+                .entry(cell.row)
+                .or_default()
+                .insert(cell.column, cell);
+        }
+    }
+    for (row_index, row_cells) in populated {
         let role_cell = |role: &ColumnRole| {
             header
                 .roles
@@ -891,15 +953,42 @@ fn compile_table_rows(
         let unit = role_cell(&ColumnRole::Unit)
             .map(|cell| cell.text.trim())
             .filter(|text| !is_missing_value(text));
-        let (condition_ids, condition_explanations) = compile_conditions(
+        let qualifier_columns = [
+            (ColumnRole::Condition, "condition_cell", "condition"),
+            (ColumnRole::Notes, "notes_cell", "notes"),
+        ];
+        let missing_qualifier = qualifier_columns
+            .iter()
+            .any(|(role, _, _)| header.roles.contains(role) && role_cell(role).is_none());
+        // Keep the entire printed parameter cell: a sub-cell rectangle is not evidenced.
+        let inline_condition = role_cell(&ColumnRole::Parameter)
+            .filter(|cell| {
+                cell.text.split_once('@').is_some_and(|(name, condition)| {
+                    !name.trim().is_empty() && !condition.trim().is_empty()
+                }) || cell
+                    .text
+                    .split_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("when"))
+            })
+            .map(|cell| (cell, "qualified_parameter", "parameter"));
+        let (condition_ids, mut condition_explanations, unresolved_note) = compile_conditions(
             document,
             page,
             table,
             row_index,
-            role_cell(&ColumnRole::Condition),
+            qualifier_columns
+                .into_iter()
+                .filter_map(|(role, source, name)| {
+                    role_cell(&role).map(|cell| (cell, source, name))
+                })
+                .chain(inline_condition),
             &row_cells,
             sketch,
         )?;
+        if missing_qualifier {
+            condition_explanations
+                .push("row is missing a source observation for a qualifier column".into());
+        }
         let package_ids = compile_packages(
             document,
             page,
@@ -942,31 +1031,31 @@ fn compile_table_rows(
                 continue;
             }
             let parsed = parser.parse(&cell.text, unit)?;
-            if let (Some(inherited), Some(raw_unit)) = (unit, parsed.raw_unit.as_deref()) {
-                if !units_compatible(parser, inherited, raw_unit)? {
-                    explanations.push(format!(
-                        "conflicting embedded unit `{raw_unit}` and unit column `{inherited}`"
-                    ));
-                    rows.push(PendingRow {
-                        result: RowValueResult {
-                            table_id: table_id.clone(),
-                            row: row_index,
-                            parameter_text: parameter.into(),
-                            symbol_text: symbol.map(str::to_string),
-                            regime: regime.clone(),
-                            value_role,
-                            value_candidate_id: None,
-                            condition_candidate_ids: condition_ids.clone(),
-                            predicate_candidates: vec![],
-                            status: RowExtractionStatus::Ambiguous,
-                            explanations,
-                        },
+            if let (Some(inherited), Some(raw_unit)) = (unit, parsed.raw_unit.as_deref())
+                && !units_compatible(parser, inherited, raw_unit)?
+            {
+                explanations.push(format!(
+                    "conflicting embedded unit `{raw_unit}` and unit column `{inherited}`"
+                ));
+                rows.push(PendingRow {
+                    result: RowValueResult {
+                        table_id: table_id.clone(),
+                        row: row_index,
+                        parameter_text: parameter.into(),
+                        symbol_text: symbol.map(str::to_string),
                         regime: regime.clone(),
-                        package_ids: package_ids.clone(),
-                        confidence: 0.0,
-                    });
-                    continue;
-                }
+                        value_role,
+                        value_candidate_id: None,
+                        condition_candidate_ids: condition_ids.clone(),
+                        predicate_candidates: vec![],
+                        status: RowExtractionStatus::Ambiguous,
+                        explanations,
+                    },
+                    regime: regime.clone(),
+                    package_ids: package_ids.clone(),
+                    confidence: 0.0,
+                });
+                continue;
             }
             let anchor = cell_anchor(document, page, table, cell);
             let quantity_id = tagged_content_id(
@@ -1003,7 +1092,12 @@ fn compile_table_rows(
                 category_prior,
                 5,
             );
-            let status = classify_row(&parsed, &predicates);
+            let mut status = classify_row(&parsed, &predicates);
+            if status == RowExtractionStatus::AcceptedByExtractor
+                && (missing_qualifier || unresolved_note)
+            {
+                status = RowExtractionStatus::Ambiguous;
+            }
             if let Some(predicate) = predicates.first() {
                 explanations.extend(predicate.reasons.clone());
             }
@@ -1055,33 +1149,52 @@ fn classify_row(parsed: &ParsedQuantity, predicates: &[PredicateScore]) -> RowEx
     }
 }
 
-fn compile_conditions(
+fn compile_conditions<'a>(
     document: &Fdx2Document,
     page: &Fdx2Page,
     table: &Fdx2Table,
     row: u32,
-    condition_cell: Option<&Fdx2Cell>,
+    row_qualifiers: impl Iterator<Item = (&'a Fdx2Cell, &'static str, &'static str)>,
     row_cells: &BTreeMap<u32, &Fdx2Cell>,
     sketch: &mut DatasheetSketch,
-) -> Result<(Vec<CandidateId>, Vec<String>), BaselineError> {
+) -> Result<(Vec<CandidateId>, Vec<String>, bool), BaselineError> {
     let mut ids = vec![];
     let mut explanations = vec![];
-    if let Some(cell) = condition_cell.filter(|cell| !is_missing_value(&cell.text)) {
+    let mut unresolved_note = false;
+    for (cell, source, name) in row_qualifiers.filter(|(cell, _, _)| !is_missing_value(&cell.text))
+    {
         let anchor = cell_anchor(document, page, table, cell);
         let candidate = ConditionCandidate {
             id: tagged_content_id(
                 "condition",
-                &serde_json::to_vec(&(&cell.text, &anchor, "condition_cell"))?,
+                &serde_json::to_vec(&(&cell.text, &anchor, source))?,
             ),
             raw_text: cell.text.clone(),
             parsed_candidate: Some(ParsedConditionCandidate {
-                fields: BTreeMap::from([("source_role".into(), "condition_cell".into())]),
+                fields: BTreeMap::from([("source_role".into(), source.into())]),
             }),
             evidence_anchors: vec![anchor],
         };
         ids.push(candidate.id.clone());
         push_unique_condition(&mut sketch.conditions, candidate);
-        explanations.push(format!("condition selected from r={row}, condition column"));
+        explanations.push(format!("condition selected from r={row}, {name} column"));
+    }
+    for evidence in &table.conditions {
+        let anchor = text_anchor(document, page, evidence);
+        let candidate = ConditionCandidate {
+            id: tagged_content_id(
+                "condition",
+                &serde_json::to_vec(&(&evidence.text, &anchor, "table_condition"))?,
+            ),
+            raw_text: evidence.text.clone(),
+            parsed_candidate: Some(ParsedConditionCandidate {
+                fields: BTreeMap::from([("source_role".into(), "table_condition".into())]),
+            }),
+            evidence_anchors: vec![anchor],
+        };
+        ids.push(candidate.id.clone());
+        push_unique_condition(&mut sketch.conditions, candidate);
+        explanations.push("condition selected from an explicitly linked table observation".into());
     }
     let markers: BTreeSet<_> = row_cells
         .values()
@@ -1115,6 +1228,7 @@ fn compile_conditions(
                 "footnote marker `{marker}` resolved within table scope"
             ));
         } else {
+            unresolved_note = true;
             explanations.push(format!(
                 "footnote marker `{marker}` abstained because table-local scope was ambiguous"
             ));
@@ -1122,7 +1236,7 @@ fn compile_conditions(
     }
     ids.sort();
     ids.dedup();
-    Ok((ids, explanations))
+    Ok((ids, explanations, unresolved_note))
 }
 
 fn compile_packages(
@@ -1293,22 +1407,24 @@ fn normalize_symbol(value: &str) -> String {
         .collect()
 }
 
-fn extract_subject_designation(title: &str) -> Option<&str> {
-    title.split_whitespace().rev().find(|token| {
-        token.len() >= 4
-            && token
-                .chars()
-                .any(|character| character.is_ascii_alphabetic())
-            && token.chars().any(|character| character.is_ascii_digit())
-            && token
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    })
+fn subject_designations(title: &str) -> impl Iterator<Item = &str> {
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|token| {
+            token.len() >= 4
+                && token
+                    .chars()
+                    .any(|character| character.is_ascii_alphabetic())
+                && token.chars().any(|character| character.is_ascii_digit())
+                && token
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
 }
 
 fn extract_manufacturer_hint(title: &str, subject: &str) -> Option<String> {
-    let hint = title.trim_end_matches(subject).trim();
-    (!hint.is_empty()).then(|| hint.to_string())
+    let hint = title.strip_suffix(subject)?.trim();
+    (!hint.is_empty() && subject_designations(hint).next().is_none()).then(|| hint.to_string())
 }
 
 #[derive(Debug)]

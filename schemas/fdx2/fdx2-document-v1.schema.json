@@ -164,6 +164,9 @@
         "rows"
       ],
       "properties": {
+        "ambiguous_qualifiers": {
+          "type": "boolean"
+        },
         "cells": {
           "type": "array",
           "items": {
@@ -174,6 +177,12 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Fdx2TextEvidence"
+          }
         },
         "footnotes": {
           "type": "array",

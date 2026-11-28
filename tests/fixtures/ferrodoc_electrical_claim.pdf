@@ -1,0 +1,53 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 1122 >>
+stream
+BT /F1 21 Tf 1 0 0 1 44 748 Tm (Example Devices ZX42-P) Tj ET
+BT /F1 17 Tf 1 0 0 1 44 705 Tm (Recommended Operating Conditions) Tj ET
+BT /F1 12 Tf 1 0 0 1 44 667 Tm (Test conditions: VIN = 5 V, TA = 25 C) Tj ET
+BT /F1 13 Tf 1 0 0 1 44 622 Tm (Parameter) Tj ET
+BT /F1 13 Tf 1 0 0 1 227 622 Tm (Conditions) Tj ET
+BT /F1 13 Tf 1 0 0 1 352 622 Tm (Min) Tj ET
+BT /F1 13 Tf 1 0 0 1 413 622 Tm (Typ) Tj ET
+BT /F1 13 Tf 1 0 0 1 476 622 Tm (Max) Tj ET
+BT /F1 13 Tf 1 0 0 1 548 622 Tm (Unit) Tj ET
+BT /F1 13 Tf 1 0 0 1 44 585 Tm (Input voltage) Tj ET
+BT /F1 13 Tf 1 0 0 1 227 585 Tm (TA = 25 C [1]) Tj ET
+BT /F1 13 Tf 1 0 0 1 352 585 Tm (2.7) Tj ET
+BT /F1 13 Tf 1 0 0 1 413 585 Tm (3.3) Tj ET
+BT /F1 13 Tf 1 0 0 1 476 585 Tm (3.6) Tj ET
+BT /F1 13 Tf 1 0 0 1 548 585 Tm (V) Tj ET
+BT /F1 13 Tf 1 0 0 1 44 548 Tm (Input voltage) Tj ET
+BT /F1 13 Tf 1 0 0 1 227 548 Tm (TA = 85 C) Tj ET
+BT /F1 13 Tf 1 0 0 1 352 548 Tm (2.8) Tj ET
+BT /F1 13 Tf 1 0 0 1 413 548 Tm (3.4) Tj ET
+BT /F1 13 Tf 1 0 0 1 476 548 Tm (3.7) Tj ET
+BT /F1 13 Tf 1 0 0 1 548 548 Tm (V) Tj ET
+BT /F1 12 Tf 1 0 0 1 44 510 Tm ([1] Valid only for the QFN-8 package.) Tj ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000311 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1485
+%%EOF

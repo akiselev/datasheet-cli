@@ -168,12 +168,11 @@ impl DatasheetSketch {
             self.validate_anchor_identity(anchor)?;
         }
         for quantity in &self.quantities {
-            if let Some(normalized) = &quantity.normalized_quantity {
-                if self.producer.quantitas_registry_identity.as_deref()
+            if let Some(normalized) = &quantity.normalized_quantity
+                && self.producer.quantitas_registry_identity.as_deref()
                     != Some(normalized.registry_identity.as_str())
-                {
-                    return Err(CompilerError::QuantitasRegistryMismatch);
-                }
+            {
+                return Err(CompilerError::QuantitasRegistryMismatch);
             }
         }
         for condition in &self.conditions {

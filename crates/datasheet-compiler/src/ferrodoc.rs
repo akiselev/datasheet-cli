@@ -2,7 +2,7 @@
 //! Portable bridge for the landed Ferrodoc FP0/FDX0 JSON contracts.
 //!
 //! These wire types deliberately mirror only the public evidence/state fields consumed by
-//! Datasheet. Keeping the bridge schema-based avoids coupling either repository's runtime.
+//! Datasheet. The runtime-independent Ferrodoc IR owns identity and state replay.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -239,22 +239,9 @@ pub struct FerrodocEvidenceDelta {
 impl FerrodocEvidenceDelta {
     pub fn logical_id(&self) -> Result<String, FerrodocBridgeError> {
         self.validate()?;
-        let projection = (
-            &self.source_pdf_sha256,
-            self.ir_schema,
-            &self.stage,
-            &self.producer,
-            &self.new_pages,
-            &self.page_additions,
-            &self.selection_hints,
-        );
-        Ok(derive_ferrodoc_id(
-            "delta",
-            &[
-                FERRODOC_EVIDENCE_DELTA_SCHEMA.as_bytes(),
-                &serde_json::to_vec(&projection)?,
-            ],
-        ))
+        let delta: ferrodoc_ir::EvidenceDelta =
+            serde_json::from_value(serde_json::to_value(self)?)?;
+        Ok(delta.id().map_err(ir_error)?.to_string())
     }
 
     fn validate(&self) -> Result<(), FerrodocBridgeError> {
@@ -312,20 +299,9 @@ impl FerrodocDocumentStateManifest {
                 return Err(FerrodocBridgeError::WrongState);
             }
         }
-        let projection = (
-            FERRODOC_DOCUMENT_STATE_SCHEMA,
-            &self.source_pdf_sha256,
-            self.ir_schema,
-            &self.evidence_delta_ids,
-            &self.reconciliation_policy_id,
-        );
-        Ok(derive_ferrodoc_id(
-            "state",
-            &[
-                FERRODOC_DOCUMENT_STATE_SCHEMA.as_bytes(),
-                &serde_json::to_vec(&projection)?,
-            ],
-        ))
+        let state: ferrodoc_ir::DocumentStateManifest =
+            serde_json::from_value(serde_json::to_value(self)?)?;
+        Ok(state.id().map_err(ir_error)?.to_string())
     }
 }
 
@@ -420,94 +396,320 @@ pub fn adapt_ferrodoc_document(
         .materialized_ir_checkpoint
         .as_ref()
         .map(|checkpoint| Sha256Digest(checkpoint.document_ir_logical_sha256.clone()));
-    let mut pages = vec![];
-    for page in &input.evidence_delta.new_pages {
-        let mut output = Fdx2Page {
-            page_id: page.id.clone(),
-            title_blocks: vec![],
-            headings: vec![],
-            paragraphs: vec![],
-            tables: vec![],
-        };
-        let mut heading_path = vec![];
-        let mut last_table = None;
-        for region in &page.regions {
-            match region.kind.as_str() {
-                "heading" => {
-                    let evidence = selected_text(region)?;
-                    let mapped = map_text(page, region, evidence)?;
-                    if infer_regime(&evidence_text(evidence)?).is_some() {
-                        heading_path = vec![evidence_text(evidence)?];
-                        output.headings.push(mapped);
-                    } else if output.title_blocks.is_empty() {
-                        output.title_blocks.push(mapped);
-                    } else {
-                        output.headings.push(mapped);
-                    }
-                    last_table = None;
-                }
-                "paragraph" => {
-                    output
-                        .paragraphs
-                        .push(map_text(page, region, selected_text(region)?)?);
-                    last_table = None;
-                }
-                "table" => {
-                    let evidence = selected_table(region)?;
-                    let FerrodocEvidenceContent::Table {
-                        rows,
-                        columns,
-                        cells,
-                    } = &evidence.content
-                    else {
-                        unreachable!("selected_table checked content");
-                    };
-                    let mapped_cells = cells
-                        .iter()
-                        .map(|cell| map_cell(page, evidence, cell))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    output.tables.push(Fdx2Table {
-                        region_id: region.id.clone(),
-                        heading_path: heading_path.clone(),
-                        rows: *rows,
-                        columns: *columns,
-                        header_rows: 1,
-                        cells: mapped_cells,
-                        footnotes: vec![],
-                        reconstruction_quality: evidence.geometry_quality.into(),
-                    });
-                    last_table = Some(output.tables.len() - 1);
-                }
-                "footnote" => {
-                    let evidence = selected_text(region)?;
-                    if let Some(table_index) = last_table {
-                        let text = evidence_text(evidence)?;
-                        let marker = leading_marker(&text).ok_or_else(|| {
-                            FerrodocBridgeError::InvalidDelta("footnote has no marker".into())
-                        })?;
-                        output.tables[table_index].footnotes.push(Fdx2Footnote {
-                            marker,
-                            evidence: map_text(page, region, evidence)?,
-                        });
-                    } else {
-                        output.paragraphs.push(map_text(page, region, evidence)?);
-                    }
-                }
-                _ => {}
+    let schema = input.evidence_delta.ir_schema;
+    Ok(Fdx2Document {
+        schema_version: format!("ferrodoc-document-ir/{}.{}", schema.major, schema.minor),
+        source_pdf_sha256: Sha256Digest(input.evidence_delta.source_pdf_sha256.clone()),
+        document_state_id: state_id,
+        document_ir_logical_sha256: checkpoint,
+        pages: input
+            .evidence_delta
+            .new_pages
+            .iter()
+            .map(|page| project_page(page, None))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// Verifies producer bytes and replays the complete ordered delta history before mapping anchors.
+/// The portable conformance fixture has a separate entry point because its PDF is synthetic.
+pub fn adapt_ferrodoc_state(
+    source_pdf: &[u8],
+    checkpoint_json: &[u8],
+    manifest_json: &[u8],
+    delta_json: &[&[u8]],
+) -> Result<Fdx2Document, FerrodocBridgeError> {
+    let checkpoint: ferrodoc_ir::Document = serde_json::from_slice(checkpoint_json)?;
+    let manifest: ferrodoc_ir::DocumentStateManifest = serde_json::from_slice(manifest_json)?;
+    let source = Sha256Digest::of_bytes(source_pdf);
+    checkpoint.validate_evidence_grade().map_err(ir_error)?;
+    let digest = checkpoint_digest(&checkpoint)?;
+    if checkpoint.input_digest.to_string() != source.0
+        || manifest
+            .materialized_ir_checkpoint
+            .as_ref()
+            .is_none_or(|reference| reference.document_ir_logical_sha256.to_string() != digest.0)
+    {
+        return Err(FerrodocBridgeError::WrongState);
+    }
+    let initial = ferrodoc_ir::Document {
+        pages: vec![],
+        ..checkpoint
+    };
+    drop(checkpoint.pages);
+    let deltas = delta_json
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes))
+        .collect::<Result<Vec<ferrodoc_ir::EvidenceDelta>, _>>()?;
+    let actual = ferrodoc_ir::materialize_state(&initial, &deltas, &manifest).map_err(ir_error)?;
+    drop(deltas);
+    if checkpoint_digest(&actual)? != digest {
+        return Err(FerrodocBridgeError::WrongState);
+    }
+    let mut pages = Vec::with_capacity(actual.pages.len());
+    for page in actual.pages {
+        let ordered = page.regions_in_reading_order().map_err(ir_error)?;
+        let mut page_roots = BTreeSet::new();
+        for observation in ordered.iter().flat_map(|r| &r.evidence) {
+            if page.is_source_text(observation, actual.input_digest) {
+                page_roots.insert(observation.id.to_string());
             }
         }
-        pages.push(output);
+        let mut projected: FerrodocPage = serde_json::from_slice(&serde_json::to_vec(&page)?)?;
+        let mut indexed: BTreeMap<_, _> = projected
+            .regions
+            .drain(..)
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        projected.regions = ordered
+            .iter()
+            .map(|r| {
+                indexed
+                    .remove(r.id.as_str())
+                    .expect("canonical region exists")
+            })
+            .collect();
+        pages.push(project_page(&projected, Some(&page_roots))?);
     }
     Ok(Fdx2Document {
         schema_version: format!(
             "ferrodoc-document-ir/{}.{}",
-            input.evidence_delta.ir_schema.major, input.evidence_delta.ir_schema.minor
+            manifest.ir_schema.major, manifest.ir_schema.minor
         ),
-        source_pdf_sha256: Sha256Digest(input.evidence_delta.source_pdf_sha256.clone()),
-        document_state_id: state_id,
-        document_ir_logical_sha256: checkpoint,
+        source_pdf_sha256: source,
+        document_state_id: manifest.id().map_err(ir_error)?.to_string(),
+        document_ir_logical_sha256: Some(digest),
         pages,
     })
+}
+
+fn checkpoint_digest(
+    document: &ferrodoc_ir::Document,
+) -> Result<Sha256Digest, FerrodocBridgeError> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, document)?;
+    Ok(Sha256Digest(format!("{:x}", hasher.finalize())))
+}
+
+fn ir_error(error: ferrodoc_ir::IrError) -> FerrodocBridgeError {
+    FerrodocBridgeError::InvalidDelta(error.to_string())
+}
+
+fn project_page(
+    page: &FerrodocPage,
+    page_roots: Option<&BTreeSet<String>>,
+) -> Result<Fdx2Page, FerrodocBridgeError> {
+    let legacy_fixture = page_roots.is_none();
+    let mut output = Fdx2Page {
+        page_id: page.id.clone(),
+        title_blocks: vec![],
+        headings: vec![],
+        paragraphs: vec![],
+        tables: vec![],
+    };
+    let mut heading_path = vec![];
+    let mut last_table = None;
+    let observed = |item: &FerrodocEvidence| page_roots.is_some_and(|ids| ids.contains(&item.id));
+    let observations: BTreeMap<_, _> = page
+        .regions
+        .iter()
+        .flat_map(|region| {
+            region
+                .evidence
+                .iter()
+                .filter(|e| observed(e))
+                .map(move |e| (e.id.as_str(), (region, e)))
+        })
+        .collect();
+    for region in &page.regions {
+        if !legacy_fixture && region.selected.is_none() {
+            continue;
+        }
+        match region.kind.as_str() {
+            "heading" => {
+                let Some(evidence) = grounded_text(region, &observed, legacy_fixture)? else {
+                    continue;
+                };
+                let mapped = map_text(page, region, evidence)?;
+                if !legacy_fixture {
+                    heading_path.clear();
+                }
+                if infer_regime(&evidence_text(evidence)?).is_some() {
+                    heading_path = vec![evidence_text(evidence)?];
+                    output.headings.push(mapped);
+                } else if output.title_blocks.is_empty() {
+                    output.title_blocks.push(mapped);
+                } else {
+                    output.headings.push(mapped);
+                }
+                last_table = None;
+            }
+            "paragraph" => {
+                if let Some(evidence) = grounded_text(region, &observed, legacy_fixture)? {
+                    let mapped = map_text(page, region, evidence)?;
+                    if !legacy_fixture && infer_regime(&mapped.text).is_some() {
+                        heading_path = vec![mapped.text.clone()];
+                        output.headings.push(mapped);
+                    } else {
+                        output.paragraphs.push(mapped);
+                    }
+                }
+                last_table = None;
+            }
+            "table" => {
+                let evidence = match selected_table(region) {
+                    Ok(item) => item,
+                    Err(_) if !legacy_fixture => continue,
+                    Err(error) => return Err(error),
+                };
+                let FerrodocEvidenceContent::Table {
+                    rows,
+                    columns,
+                    cells,
+                } = &evidence.content
+                else {
+                    unreachable!("selected_table checked content");
+                };
+                if !legacy_fixture
+                    && cells
+                        .iter()
+                        .flat_map(|cell| &cell.source_spans)
+                        .any(|span| !observations.contains_key(span.evidence_id.as_str()))
+                {
+                    return Err(FerrodocBridgeError::InvalidDelta(
+                        "unrooted table source span".into(),
+                    ));
+                }
+                let relations = evidence
+                    .engine_metadata
+                    .get(ferrodoc_ir::TABLE_RELATIONS_KEY)
+                    .map(|value| {
+                        serde_json::from_value::<ferrodoc_ir::TableRelations>(value.clone())
+                    })
+                    .transpose()?;
+                let header_rows = if let Some(relations) = &relations {
+                    let count = u32::try_from(relations.column_header_rows.len())
+                        .map_err(|_| FerrodocBridgeError::InvalidGeometry)?;
+                    if !relations.column_header_rows.iter().copied().eq(0..count) || count > *rows {
+                        return Err(FerrodocBridgeError::InvalidDelta(
+                            "unsupported table header rows".into(),
+                        ));
+                    }
+                    count
+                } else {
+                    u32::from(legacy_fixture)
+                };
+                let mut mapped_cells = cells
+                    .iter()
+                    .map(|cell| map_cell(page, evidence, cell))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut footnotes = Vec::new();
+                let mut ambiguous_qualifiers = relations
+                    .as_ref()
+                    .is_some_and(|r| !r.unresolved_markers.is_empty());
+                if !legacy_fixture {
+                    for (cell, source) in mapped_cells.iter_mut().zip(cells) {
+                        cell.markers.clear();
+                        if source.geometry.is_some()
+                            && cells.iter().any(|other| {
+                                (other.row, other.column) != (cell.row, cell.column)
+                                    && other.geometry == source.geometry
+                            })
+                        {
+                            cell.geometry.clear();
+                            cell.geometry_quality = GeometryQuality::PageOnly;
+                        }
+                    }
+                    for note in relations.iter().flat_map(|item| &item.footnotes) {
+                        // FDX2 has one text anchor per footnote. Retain the table while refusing
+                        // promotion when a note needs several independently grounded records.
+                        if note.marker_evidence_id.is_some()
+                            || !note.continuation_evidence_ids.is_empty()
+                        {
+                            ambiguous_qualifiers = true;
+                            continue;
+                        }
+                        let (owner, observation) = observations
+                            .get(note.note_evidence_id.as_str())
+                            .ok_or_else(|| {
+                                FerrodocBridgeError::InvalidDelta("unresolved table note".into())
+                            })?;
+                        for position in &note.cells {
+                            let cell = mapped_cells
+                                .iter_mut()
+                                .find(|cell| {
+                                    cell.row == position.row && cell.column == position.column
+                                })
+                                .ok_or_else(|| {
+                                    FerrodocBridgeError::InvalidDelta(
+                                        "unresolved table note cell".into(),
+                                    )
+                                })?;
+                            cell.markers.push(note.marker.clone());
+                        }
+                        footnotes.push(Fdx2Footnote {
+                            marker: note.marker.clone(),
+                            evidence: map_text(page, owner, observation)?,
+                        });
+                    }
+                }
+                let mut conditions = Vec::new();
+                for id in relations.iter().flat_map(|r| &r.condition_evidence_ids) {
+                    let (owner, observation) = observations.get(id.as_str()).ok_or_else(|| {
+                        FerrodocBridgeError::InvalidDelta("unresolved table condition".into())
+                    })?;
+                    conditions.push(map_text(page, owner, observation)?);
+                }
+                output.tables.push(Fdx2Table {
+                    region_id: region.id.clone(),
+                    heading_path: heading_path.clone(),
+                    rows: *rows,
+                    columns: *columns,
+                    header_rows,
+                    conditions,
+                    ambiguous_qualifiers,
+                    cells: mapped_cells,
+                    footnotes,
+                    reconstruction_quality: evidence.geometry_quality.into(),
+                });
+                last_table = Some(output.tables.len() - 1);
+            }
+            "footnote" => {
+                let Some(evidence) = grounded_text(region, &observed, legacy_fixture)? else {
+                    continue;
+                };
+                if let Some(table_index) = last_table.filter(|_| legacy_fixture) {
+                    let text = evidence_text(evidence)?;
+                    let marker = leading_marker(&text).ok_or_else(|| {
+                        FerrodocBridgeError::InvalidDelta("footnote has no marker".into())
+                    })?;
+                    output.tables[table_index].footnotes.push(Fdx2Footnote {
+                        marker,
+                        evidence: map_text(page, region, evidence)?,
+                    });
+                } else {
+                    output.paragraphs.push(map_text(page, region, evidence)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    // An explicitly linked condition or footnote can also have a selected paragraph on the page.
+    let linked: BTreeSet<_> = output
+        .tables
+        .iter()
+        .flat_map(|table| {
+            table
+                .footnotes
+                .iter()
+                .map(|note| &note.evidence.evidence_id)
+                .chain(table.conditions.iter().map(|e| &e.evidence_id))
+        })
+        .collect();
+    output
+        .paragraphs
+        .retain(|e| !linked.contains(&e.evidence_id));
+    Ok(output)
 }
 
 pub fn compile_ferrodoc_analog_power_baseline(
@@ -626,21 +828,52 @@ fn validate_pages(delta: &FerrodocEvidenceDelta) -> Result<(), FerrodocBridgeErr
                     }
                 }
             }
-            if let Some(selected) = &region.selected {
-                if selected.evidence_ids.is_empty()
+            if let Some(selected) = &region.selected
+                && (selected.evidence_ids.is_empty()
                     || selected
                         .evidence_ids
                         .iter()
-                        .any(|id| !evidence_ids.contains(id.as_str()))
-                {
-                    return Err(FerrodocBridgeError::InvalidDelta(
-                        "invalid selected view".into(),
-                    ));
-                }
+                        .any(|id| !evidence_ids.contains(id.as_str())))
+            {
+                return Err(FerrodocBridgeError::InvalidDelta(
+                    "invalid selected view".into(),
+                ));
             }
         }
     }
     Ok(())
+}
+
+fn grounded_text<'a>(
+    region: &'a FerrodocRegion,
+    observed: &impl Fn(&FerrodocEvidence) -> bool,
+    legacy_fixture: bool,
+) -> Result<Option<&'a FerrodocEvidence>, FerrodocBridgeError> {
+    if legacy_fixture {
+        return selected_text(region).map(Some);
+    }
+    let Some(view) = &region.selected else {
+        return Ok(None);
+    };
+    for id in &view.evidence_ids {
+        let Some(item) = region.evidence.iter().find(|item| item.id == *id) else {
+            continue;
+        };
+        if !matches!(item.content, FerrodocEvidenceContent::Text { .. }) {
+            continue;
+        }
+        if observed(item) {
+            return Ok(Some(item));
+        }
+        if let Some(raw) = region
+            .evidence
+            .iter()
+            .find(|raw| raw.content == item.content && observed(raw))
+        {
+            return Ok(Some(raw));
+        }
+    }
+    Ok(None)
 }
 
 fn selected_text(region: &FerrodocRegion) -> Result<&FerrodocEvidence, FerrodocBridgeError> {
@@ -691,8 +924,17 @@ fn map_text(
         evidence_id: evidence.id.clone(),
         region_id: region.id.clone(),
         text: evidence_text(evidence)?,
-        geometry: normalized_geometry(page, evidence.geometry.as_ref())?,
-        geometry_quality: evidence.geometry_quality.into(),
+        geometry: normalized_geometry(
+            page,
+            evidence.geometry.as_ref(),
+            evidence.geometry_quality,
+            &evidence.provenance.input_digest,
+        )?,
+        geometry_quality: if evidence.geometry.is_some() {
+            evidence.geometry_quality.into()
+        } else {
+            GeometryQuality::Unknown
+        },
     })
 }
 
@@ -720,30 +962,70 @@ fn map_cell(
         markers: bracket_markers(&cell.text),
         geometry: normalized_geometry(
             page,
-            cell.geometry.as_ref().or(table_evidence.geometry.as_ref()),
+            cell.geometry.as_ref(),
+            cell.geometry_quality,
+            &table_evidence.provenance.input_digest,
         )?,
-        geometry_quality: cell.geometry_quality.into(),
+        geometry_quality: if cell.geometry.is_some() {
+            cell.geometry_quality.into()
+        } else {
+            GeometryQuality::Unknown
+        },
     })
 }
 
 fn normalized_geometry(
     page: &FerrodocPage,
     geometry: Option<&FerrodocPageRect>,
+    quality: FerrodocGeometryQuality,
+    input_digest: &str,
 ) -> Result<Vec<SourceGeometry>, FerrodocBridgeError> {
+    if matches!(
+        quality,
+        FerrodocGeometryQuality::PageOnly | FerrodocGeometryQuality::Unknown
+    ) {
+        return Ok(vec![]);
+    }
     let Some(geometry) = geometry else {
         return Ok(vec![]);
     };
-    let width = page.bounds.rect.width;
-    let height = page.bounds.rect.height;
+    let bounds = &page.bounds.rect;
+    let (x, y, width, height) = match (geometry.rect.space.as_str(), geometry.rect.unit.as_str()) {
+        ("pdf", "point") => (bounds.x, bounds.y, bounds.width, bounds.height),
+        ("normalized", "ratio") => (0., 0., 1., 1.),
+        ("image", "pixel") => {
+            let mut matching = page
+                .artifacts
+                .iter()
+                .filter(|item| item["digest"] == input_digest);
+            let artifact = matching
+                .next()
+                .ok_or(FerrodocBridgeError::InvalidGeometry)?;
+            if matching.next().is_some() {
+                return Err(FerrodocBridgeError::InvalidGeometry);
+            }
+            (
+                0.,
+                0.,
+                artifact["width"]
+                    .as_f64()
+                    .ok_or(FerrodocBridgeError::InvalidGeometry)?,
+                artifact["height"]
+                    .as_f64()
+                    .ok_or(FerrodocBridgeError::InvalidGeometry)?,
+            )
+        }
+        _ => return Err(FerrodocBridgeError::InvalidGeometry),
+    };
     if width <= 0.0 || height <= 0.0 || geometry.page_index != page.index {
         return Err(FerrodocBridgeError::InvalidGeometry);
     }
     let rect = &geometry.rect;
     let normalized = SourceGeometry {
-        left: rect.x / width,
-        top: rect.y / height,
-        right: (rect.x + rect.width) / width,
-        bottom: (rect.y + rect.height) / height,
+        left: (rect.x - x) / width,
+        top: (rect.y - y) / height,
+        right: (rect.x - x + rect.width) / width,
+        bottom: (rect.y - y + rect.height) / height,
     };
     normalized
         .validate()
@@ -791,18 +1073,6 @@ fn validate_stable_id(prefix: &str, value: &str) -> Result<(), FerrodocBridgeErr
         .and_then(|rest| rest.strip_prefix('_'))
         .ok_or(FerrodocBridgeError::InvalidStableId)?;
     validate_digest(digest).map_err(|_| FerrodocBridgeError::InvalidStableId)
-}
-
-fn derive_ferrodoc_id(prefix: &str, parts: &[&[u8]]) -> String {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(prefix.as_bytes());
-    bytes.push(0);
-    for part in parts {
-        bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        bytes.extend_from_slice(part);
-    }
-    let digest = Sha256::digest(bytes);
-    format!("{prefix}_{digest:x}")
 }
 
 #[derive(Debug)]
