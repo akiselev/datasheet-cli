@@ -1,3 +1,3 @@
-/tests/fixtures/*.pdf binary
-/tests/fixtures/*.json text eol=lf
-/tests/goldens/*.json text eol=lf
+# Evidence receipts and golden tests bind the exact bytes of these artifacts.
+*.json text eol=lf
+*.pdf binary
